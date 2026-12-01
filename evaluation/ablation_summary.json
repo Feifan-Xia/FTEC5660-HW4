@@ -1,0 +1,57 @@
+{
+  "b0": {
+    "tables": 100.0,
+    "chunks": 100.0,
+    "parse": 100.0,
+    "recall": 71.7,
+    "kept": 100.0,
+    "rejected": 0.0,
+    "accuracy": 75.0,
+    "total": 53.15,
+    "seconds": 6.1
+  },
+  "v1": {
+    "tables": 100.0,
+    "chunks": 100.0,
+    "parse": 100.0,
+    "recall": 91.3,
+    "kept": 100.0,
+    "rejected": 0.0,
+    "accuracy": 85.0,
+    "total": 62.0,
+    "seconds": 7.5
+  },
+  "v2": {
+    "tables": 100.0,
+    "chunks": 100.0,
+    "parse": 100.0,
+    "recall": 91.3,
+    "kept": 100.0,
+    "rejected": 71.4,
+    "accuracy": 95.0,
+    "total": 71.14,
+    "seconds": 6.7
+  },
+  "v3": {
+    "tables": 100.0,
+    "chunks": 100.0,
+    "parse": 100.0,
+    "recall": 95.7,
+    "kept": 100.0,
+    "rejected": 71.4,
+    "accuracy": 96.7,
+    "total": 71.48,
+    "seconds": 7.6
+  },
+  "final": {
+    "tables": 100.0,
+    "chunks": 100.0,
+    "parse": 100.0,
+    "recall": 100.0,
+    "kept": 100.0,
+    "rejected": 100.0,
+    "accuracy": 100.0,
+    "total": 75.0,
+    "seconds": 46.1
+  }
+}

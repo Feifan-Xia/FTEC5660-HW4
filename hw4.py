@@ -17,9 +17,12 @@ import threading
 import time
 import traceback
 import unicodedata
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+from bs4 import BeautifulSoup
 
 from dotenv import load_dotenv
 from langchain_core.callbacks import BaseCallbackHandler
@@ -33,6 +36,249 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+LEGAL_SUFFIXES_LOCAL = {"inc", "corp", "corporation", "ltd", "limited", "plc", "llc", "co"}
+_KNOWN_COMPANIES: set[str] = set()
+_KNOWN_COMPANY_KEYS: set[str] = set()
+_BROKER_KEYS: set[str] = set()
+_COMPANY_DOCS: dict[str, list[tuple[str, int]]] = {}
+ABLATION_VARIANT = os.environ.get("HW4_VARIANT", "final").strip().lower()
+LOCAL_PROVIDER = os.environ.get("HW4_LOCAL_PROVIDER", "").strip().lower()
+
+if LOCAL_PROVIDER == "opencode-go":
+    # OpenCode Go routes OpenAI-compatible requests by conversation session.
+    session = os.environ.get("OPENCODE_SESSION") or str(uuid.uuid4())
+    if not getattr(ChatDeepSeek, "_hw4_opencode_patched", False):
+        _original_chat_init = ChatDeepSeek.__init__
+
+        def _opencode_chat_init(self, *args: Any, **kwargs: Any) -> None:
+            kwargs.setdefault("default_headers", {"x-opencode-session": session})
+            if kwargs.get("model") == "deepseek-v4-flash":
+                kwargs["model"] = "deepseek-v4.1-flash"
+            _original_chat_init(self, *args, **kwargs)
+
+        ChatDeepSeek.__init__ = _opencode_chat_init
+        ChatDeepSeek._hw4_opencode_patched = True
+
+PARSE_COMPANIES_PROMPT = """Extract the companies that the question asks about.
+
+Return strict JSON: {"companies": ["name 1", "name 2"]}
+
+Rules:
+- Copy each company name exactly as written in the question.
+- Include every company in a comparison.
+- Exclude brokers, audit firms, auditors, and generic words such as management.
+- Return an empty list if the question names no company.
+
+Question: {question}"""
+
+RERANK_PROMPT = """Question: {question}
+
+Candidate passages:
+{passages}
+
+Decide whether the passages explicitly contain the requested fact or facts for the
+company and fiscal year in the question. Return strict JSON:
+{{"answerable": true, "indices": [1, 2]}}
+
+Rules:
+- Choose at most 5 passage numbers. Best passage first.
+- For a comparison, choose passages for both companies.
+- Set answerable to false and indices to [] when the requested figure, person,
+  rating, or other fact is absent from every passage.
+- A rounded or unrelated passage does not count as the exact requested fact.
+
+JSON:"""
+
+
+def _clean_text(text: str) -> str:
+    """Collapse whitespace without changing the words or numbers themselves."""
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _name_key(name: Any) -> str:
+    """Match company names case- and suffix-insensitively."""
+    words = re.sub(r"[^a-z0-9]+", " ", str(name).lower()).split()
+    return " ".join(w for w in words if w not in LEGAL_SUFFIXES_LOCAL)
+
+
+def _strip_legal_suffix(name: str) -> str:
+    return re.sub(r"\s+(?:Inc|Corp|Corporation|Ltd|Limited|plc|LLC|Co)\.?$", "", name, flags=re.I).strip()
+
+
+def _extract_doc_meta(file_name: str, html: str) -> tuple[str, int, str]:
+    """Read the company, fiscal year and document type from the document header."""
+    soup = BeautifulSoup(html or "", "lxml")
+    for tag in soup(["script", "style", "nav"]):
+        tag.decompose()
+
+    h1 = soup.find("h1")
+    legal_name = _clean_text(h1.get_text(" ", strip=True)) if h1 else file_name
+    page_text = _clean_text(soup.get_text(" ", strip=True))
+    title_text = _clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
+    heading_bits = [title_text]
+    for node in soup.find_all(["h1", "h2"], limit=4):
+        heading_bits.append(_clean_text(node.get_text(" ", strip=True)))
+    for node in soup.find_all("p", limit=3):
+        heading_bits.append(_clean_text(node.get_text(" ", strip=True)))
+    header_text = " ".join(bit for bit in heading_bits if bit)
+    lower = header_text.lower()
+
+    if "earnings conference call" in lower or "earnings call" in lower:
+        doc_type = "earnings_call"
+    elif "results review" in lower:
+        doc_type = "research_report"
+    elif "annual report" in lower:
+        doc_type = "annual_report"
+    else:
+        doc_type = "annual_report"
+
+    if doc_type == "annual_report":
+        match = re.search(r"Annual Report\s+(20\d{2})", header_text, re.I)
+    elif doc_type == "earnings_call":
+        match = re.search(r"(?:Full Year|FY)\s*(20\d{2}).*Earnings Conference Call", header_text, re.I)
+        match = match or re.search(r"\b(20\d{2})\b", header_text)
+    else:
+        match = re.search(r"FY\s*(20\d{2}).*results review", header_text, re.I)
+        match = match or re.search(r"\b(20\d{2})\b", header_text)
+    fiscal_year = int(match.group(1)) if match else 2025
+
+    company = _strip_legal_suffix(legal_name.split("(")[0].strip())
+    if doc_type == "research_report":
+        broker = re.search(r"^\s*(.+?)\s+[—-]\s+Equity Research", page_text, re.I)
+        if broker:
+            _BROKER_KEYS.add(_name_key(broker.group(1)))
+    return company, fiscal_year, doc_type
+
+
+def _split_long_text(text: str, limit: int) -> list[str]:
+    """Keep every word while fitting the text into a chunk."""
+    text = _clean_text(text)
+    if len(text) <= limit:
+        return [text]
+    pieces: list[str] = []
+    current: list[str] = []
+    for word in text.split():
+        candidate = " ".join(current + [word])
+        if len(candidate) <= limit:
+            current.append(word)
+        else:
+            if current:
+                pieces.append(" ".join(current))
+            current = [word]
+    if current:
+        pieces.append(" ".join(current))
+    return pieces
+
+
+def _message_text(value: Any) -> str:
+    """Read text from a LangChain message or a plain string."""
+    if isinstance(value, str):
+        return value
+    content = getattr(value, "content", value)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        )
+    return str(content)
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    """Parse one JSON object from a model reply that may use a Markdown fence."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("no JSON object in model reply")
+    value = json.loads(text[start:end + 1])
+    if not isinstance(value, dict):
+        raise ValueError("model reply is not a JSON object")
+    return value
+
+
+def _tokenize(text: Any) -> list[str]:
+    """Lexical tokens that keep numbers and lightly normalise plurals."""
+    text = str(text or "").lower().replace("\u2212", "-")
+    text = re.sub(r"\(([\d,.]+)\)", r"-\1", text)
+    found = re.findall(r"-?\d[\d,]*(?:\.\d+)?|[a-z][a-z'-]*", text)
+    tokens: list[str] = []
+    for token in found:
+        if token[0].isdigit():
+            tokens.append(token)
+            if "," in token:
+                tokens.append(token.replace(",", ""))
+            continue
+        token = token.strip("'-")
+        if len(token) > 4 and token.endswith("s") and not token.endswith("ss"):
+            token = token[:-1]
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _supported_years(doc_type: str, fiscal_year: int) -> set[int]:
+    """Years that can appear in a document of this type."""
+    if doc_type == "annual_report":
+        return {fiscal_year, fiscal_year - 1}
+    if doc_type == "earnings_call":
+        return {fiscal_year, fiscal_year + 1}
+    return {fiscal_year, fiscal_year + 1, fiscal_year + 2}
+
+
+QUESTION_STOPWORDS = {
+    "what", "which", "who", "how", "much", "many", "was", "were", "is", "are",
+    "did", "does", "do", "the", "of", "for", "to", "at", "on", "in", "by", "with",
+    "and", "or", "its", "it", "company", "companies", "report", "reported",
+    "held", "hold", "generate", "generated", "value", "year", "fy", "december",
+    "usd", "millions", "million", "percent", "end", "how", "from", "that", "this",
+    "their", "our", "has", "have", "had", "about", "announce", "announced",
+}
+
+
+def _content_terms(question: str, companies: list[str]) -> list[str]:
+    """Distinctive question words used to boost the matching fact row."""
+    company_tokens = set(_tokenize(" ".join(companies)))
+    terms: list[str] = []
+    for token in _tokenize(question):
+        if token in QUESTION_STOPWORDS or token in company_tokens:
+            continue
+        if len(token) > 3 and not token[0].isdigit() and token not in terms:
+            terms.append(token)
+    return terms
+
+
+def _allowed_doc_years(question_year: int, doc_type: str) -> set[int]:
+    """Document years that may contain a fact for this question year."""
+    if doc_type == "annual_report":
+        return {question_year, question_year + 1}
+    if doc_type == "earnings_call":
+        return {question_year - 1, question_year}
+    return {question_year - 2, question_year - 1, question_year}
+
+
+def _naive_chunks(file_name: str, html: str) -> list[Document]:
+    """B0 baseline: BeautifulSoup get_text() with fixed-size splitting."""
+    company, fiscal_year, doc_type = _extract_doc_meta(file_name, html)
+    _KNOWN_COMPANIES.add(company)
+    _KNOWN_COMPANY_KEYS.add(_name_key(company))
+    soup = BeautifulSoup(html or "", "lxml")
+    for tag in soup(["script", "style", "nav"]):
+        tag.decompose()
+    text = _clean_text(soup.get_text(" ", strip=True))
+    chunks = []
+    for piece in _split_long_text(text, 1200):
+        chunks.append(Document(
+            page_content=piece,
+            metadata={"source": file_name, "company": company,
+                      "fiscal_year": fiscal_year, "doc_type": doc_type,
+                      "section": "", "kind": "text"},
+        ))
+    return chunks
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -43,7 +289,49 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+    soup = BeautifulSoup(table_html or "", "lxml")
+    table = soup.find("table") or soup
+    caption_node = table.find("caption")
+    caption = _clean_text(caption_node.get_text(" ", strip=True)) if caption_node else ""
+
+    header_cells: list[str] = []
+    thead = table.find("thead")
+    header_rows = thead.find_all("tr") if thead else []
+    if not header_rows:
+        first_row = table.find("tr")
+        header_rows = [first_row] if first_row else []
+    for row in header_rows:
+        cells = row.find_all(["th", "td"], recursive=False)
+        if cells:
+            header_cells = [_clean_text(c.get_text(" ", strip=True)) for c in cells]
+
+    lines: list[str] = []
+    for row in table.find_all("tr"):
+        if thead and row.find_parent("thead") is not None:
+            continue
+        cells = row.find_all(["th", "td"], recursive=False)
+        if len(cells) < 2:
+            continue
+        values = [_clean_text(c.get_text(" ", strip=True)) for c in cells]
+        row_label = values[0]
+        if not row_label:
+            continue
+        columns = header_cells[1:]
+        if len(columns) != len(values) - 1:
+            columns = [f"column {i + 1}" for i in range(len(values) - 1)]
+
+        full_line = f"{row_label} | " + " | ".join(
+            f"{col}: {value}" for col, value in zip(columns, values[1:]) if value
+        )
+        if len(full_line) <= MAX_LINE_CHARS:
+            lines.append(full_line)
+        else:
+            for col, value in zip(columns, values[1:]):
+                if value:
+                    piece = f"{row_label} | {col}: {value}"
+                    if len(piece) <= MAX_LINE_CHARS:
+                        lines.append(piece)
+    return (caption + "\n" if caption else "") + "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +341,83 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+    if ABLATION_VARIANT == "b0":
+        return _naive_chunks(file_name, html)
+    company, fiscal_year, doc_type = _extract_doc_meta(file_name, html)
+    _KNOWN_COMPANIES.add(company)
+    _KNOWN_COMPANY_KEYS.add(_name_key(company))
+    _COMPANY_DOCS.setdefault(_name_key(company), []).append((doc_type, fiscal_year))
+
+    soup = BeautifulSoup(html or "", "lxml")
+    for tag in soup(["script", "style", "nav"]):
+        tag.decompose()
+    root = soup.body or soup
+
+    blocks: list[tuple[str, str, str]] = []
+    section = "Document overview"
+    for node in root.find_all(["h1", "h2", "h3", "p", "li", "table"]):
+        if node.name in ("h2", "h3"):
+            section = _clean_text(node.get_text(" ", strip=True)) or section
+            continue
+        if node.name != "table" and node.find_parent("table") is not None:
+            continue
+        if node.name == "table":
+            table_lines = table_to_text(str(node)).splitlines()
+            caption = table_lines[0] if table_lines else ""
+            for line in table_lines[1:]:
+                blocks.append((f"{caption}\n{line}" if caption else line, section, "table"))
+        else:
+            text = _clean_text(node.get_text(" ", strip=True))
+            if text:
+                blocks.append((text, section, "text"))
+    if not blocks:
+        blocks.append((_clean_text(root.get_text(" ", strip=True)), section, "text"))
+
+    chunks: list[Document] = []
+    current: list[str] = []
+    current_section = ""
+    current_kind = "text"
+
+    def flush() -> None:
+        nonlocal current, current_section, current_kind
+        if not current:
+            return
+        header = (
+            f"source: {file_name} | company: {company} | "
+            f"fiscal_year: {fiscal_year} | doc_type: {doc_type}"
+        )
+        body = f"Section: {current_section}\n" + "\n\n".join(current)
+        chunks.append(Document(
+            page_content=f"{header}\n{body}",
+            metadata={
+                "source": file_name,
+                "company": company,
+                "fiscal_year": fiscal_year,
+                "doc_type": doc_type,
+                "section": current_section,
+                "kind": current_kind,
+            },
+        ))
+        current, current_section, current_kind = [], "", "text"
+
+    for text, block_section, block_kind in blocks:
+        header = (
+            f"source: {file_name} | company: {company} | "
+            f"fiscal_year: {fiscal_year} | doc_type: {doc_type}"
+        )
+        budget = MAX_CHUNK_CHARS - len(header) - len(f"Section: {block_section}\n") - 4
+        for piece in _split_long_text(text, max(200, budget)):
+            candidate = "\n\n".join(current + [piece])
+            candidate_budget = MAX_CHUNK_CHARS - len(header) - len(f"Section: {block_section}\n") - 4
+            if current and (block_section != current_section or len(candidate) > candidate_budget):
+                flush()
+                candidate_budget = MAX_CHUNK_CHARS - len(header) - len(f"Section: {block_section}\n") - 4
+            current.append(piece)
+            current_section = block_section
+            if block_kind == "table":
+                current_kind = "table"
+    flush()
+    return chunks
 
 
 def parse_query(question: str) -> dict:
@@ -62,7 +426,81 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+    def question_year() -> int | None:
+        patterns = [
+            r"\bFY\s*(20\d{2})\b",
+            r"\bfiscal\s+year\s*(20\d{2})\b",
+            r"\b31\s+December\s+(20\d{2})\b",
+            r"\bDecember\s+(20\d{2})\b",
+        ]
+        hits: list[tuple[int, int]] = []
+        for pattern in patterns:
+            for match in re.finditer(pattern, question, re.I):
+                hits.append((match.start(), int(match.group(1))))
+        return min(hits)[1] if hits else None
+
+    lower = question.lower()
+    if "earnings call" in lower or "fourth-quarter" in lower:
+        doc_type = "earnings_call"
+    elif re.search(
+        r"\b(?:target price|investment rating|rating|forecast|results review|"
+        r"equity research|broker|estimates)\b",
+        lower,
+    ):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+
+    def clean_names(names: Any) -> list[str]:
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, (list, tuple)):
+            return []
+        output: list[str] = []
+        seen: set[str] = set()
+        for raw in names:
+            name = _clean_text(str(raw)).strip(" .,;:")
+            name = re.sub(r"['\u2019]s$", "", name, flags=re.I)
+            name = _strip_legal_suffix(name)
+            key = _name_key(name)
+            if not key or key in seen or key in _BROKER_KEYS:
+                continue
+            if re.search(r"\b(?:LLP|Securities|Equity Research|Capital)\b", name, re.I):
+                continue
+            seen.add(key)
+            output.append(name)
+        return output
+
+    def known_matches() -> list[str]:
+        hits: list[tuple[int, str]] = []
+        for name in sorted(_KNOWN_COMPANIES, key=len, reverse=True):
+            suffix = r"(?:\s+(?:Inc|Corp|Corporation|Ltd|Limited|plc|LLC|Co)\.?)?"
+            pattern = rf"(?<!\w){re.escape(name)}{suffix}(?:['\u2019]s)?(?!\w)"
+            for match in re.finditer(pattern, question, re.I):
+                hits.append((match.start(), name))
+        hits.sort()
+        return clean_names([name for _, name in hits])
+
+    try:
+        reply = make_llm(temperature=0.0, max_tokens=180).invoke(
+            PARSE_COMPANIES_PROMPT.format(question=question)
+        )
+        companies = clean_names(_json_object(_message_text(reply)).get("companies", []))
+    except Exception:
+        companies = []
+    for name in known_matches():
+        if _name_key(name) not in {_name_key(c) for c in companies}:
+            companies.append(name)
+    if not companies:
+        tail = question.split(":", 1)[-1] if ":" in question else question
+        candidates = re.findall(r"\b(?:[A-Z][\w'&-]*\s+){1,4}[A-Z][\w'&-]*\b", tail)
+        companies = clean_names(candidates)[:2]
+
+    return {
+        "companies": companies,
+        "fiscal_year": question_year(),
+        "doc_type": doc_type,
+    }
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -71,7 +509,78 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+    from rank_bm25 import BM25Okapi
+
+    docs = list(chunks)
+    doc_keys: list[str] = []
+    doc_types: list[str] = []
+    doc_years: list[int | None] = []
+    searchable: list[str] = []
+    company_keys: set[str] = set()
+    for doc in docs:
+        meta = doc.metadata or {}
+        key = _name_key(meta.get("company", ""))
+        doc_keys.append(key)
+        doc_types.append(str(meta.get("doc_type", "annual_report")))
+        doc_years.append(meta.get("fiscal_year") if isinstance(meta.get("fiscal_year"), int) else None)
+        company_keys.add(key)
+        searchable.append(
+            doc.page_content + "\n" + " ".join([
+                str(meta.get("company", "")), str(meta.get("company", "")),
+                str(meta.get("doc_type", "")), str(meta.get("fiscal_year", "")),
+                str(meta.get("section", "")),
+            ])
+        )
+    tokenized = [_tokenize(text) for text in searchable]
+    return {
+        "docs": docs,
+        "doc_keys": doc_keys,
+        "doc_types": doc_types,
+        "doc_years": doc_years,
+        "company_keys": company_keys,
+        "bm25": BM25Okapi(tokenized),
+    }
+
+
+def _plain_retrieve(index: Any, question: str) -> list[Document]:
+    """B0/V1: BM25 top-5 over the whole corpus, with no query logic."""
+    docs = index["docs"]
+    scores = index["bm25"].get_scores(_tokenize(question))
+    ranked = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)
+    return [docs[i] for i in ranked[:MAX_RETRIEVED]]
+
+
+def _rerank_candidates(index: Any, question: str, candidates: list[int]) -> list[Document]:
+    """Use the same allowed LLM to check answerability and choose the best passages."""
+    docs = index["docs"]
+    if not candidates:
+        return []
+    passages = []
+    for number, position in enumerate(candidates[:12], 1):
+        passages.append(f"[{number}] {docs[position].page_content[:1500]}")
+    try:
+        reply = make_llm(temperature=0.0, max_tokens=200).invoke(
+            RERANK_PROMPT.format(question=question, passages="\n\n".join(passages))
+        )
+        parsed = _json_object(_message_text(reply))
+    except Exception:
+        return [docs[i] for i in candidates[:MAX_RETRIEVED]]
+    if parsed.get("answerable") is False:
+        return []
+    chosen: list[int] = []
+    raw_indices = parsed.get("indices", [])
+    if not isinstance(raw_indices, (list, tuple)):
+        raw_indices = []
+    for value in raw_indices:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= number <= len(candidates) and candidates[number - 1] not in chosen:
+            chosen.append(candidates[number - 1])
+    if not chosen:
+        chosen = candidates[:MAX_RETRIEVED]
+    return [docs[i] for i in chosen[:MAX_RETRIEVED]]
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -80,7 +589,77 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+    if ABLATION_VARIANT in ("b0", "v1"):
+        return _plain_retrieve(index, question)
+
+    docs = index["docs"]
+    parsed = parse_query(question)
+    companies = parsed.get("companies", []) if isinstance(parsed, dict) else []
+    doc_type = parsed.get("doc_type", "annual_report") if isinstance(parsed, dict) else "annual_report"
+    year = parsed.get("fiscal_year") if isinstance(parsed, dict) else None
+    keys = [_name_key(c) for c in companies if _name_key(c)]
+    key_set = set(keys)
+
+    if any(key not in index["company_keys"] for key in keys):
+        return []
+    if year is not None:
+        supported = set()
+        for dtype, fyear in zip(index["doc_types"], index["doc_years"]):
+            if dtype == doc_type and isinstance(fyear, int):
+                supported.update(_supported_years(dtype, fyear))
+        if year not in supported:
+            return []
+
+    allowed_doc_years = _allowed_doc_years(year, doc_type) if year is not None else None
+    pool: list[int] = []
+    for i, doc in enumerate(docs):
+        if keys and index["doc_keys"][i] not in key_set:
+            continue
+        if index["doc_types"][i] != doc_type:
+            continue
+        if allowed_doc_years is not None and index["doc_years"][i] not in allowed_doc_years:
+            continue
+        pool.append(i)
+    if not pool:
+        return []
+
+    query_tokens = _tokenize(question + " " + " ".join(companies))
+    raw_scores = index["bm25"].get_scores(query_tokens)
+    content_terms = _content_terms(question, companies)
+    low = min(raw_scores[i] for i in pool)
+    high = max(raw_scores[i] for i in pool)
+    numeric_question = bool(re.search(
+        r"how much|what was|what were|value|at 31 december|in usd|in percent|revenues?|income|assets|cash|employees|borrowing|receivable|inventor",
+        question, re.I,
+    ))
+    scores: dict[int, float] = {}
+    for i in pool:
+        score = (raw_scores[i] - low) / (high - low + 1e-9)
+        text = docs[i].page_content
+        text_tokens = set(_tokenize(text))
+        score += min(0.50, 0.12 * sum(term in text_tokens for term in content_terms))
+        if year is not None and str(year) in text:
+            score += 0.20
+        if numeric_question and (docs[i].metadata or {}).get("kind") == "table":
+            score += 0.12
+        scores[i] = score
+
+    if len(keys) > 1 and ABLATION_VARIANT in ("v3", "final"):
+        per_company: dict[str, list[int]] = {}
+        for key in keys:
+            company_pool = [i for i in pool if index["doc_keys"][i] == key]
+            per_company[key] = sorted(company_pool, key=lambda i: scores[i], reverse=True)[:6]
+        candidates: list[int] = []
+        for rank in range(6):
+            for key in keys:
+                if rank < len(per_company[key]) and per_company[key][rank] not in candidates:
+                    candidates.append(per_company[key][rank])
+    else:
+        candidates = sorted(pool, key=lambda i: scores[i], reverse=True)[:12]
+
+    if ABLATION_VARIANT == "final":
+        return _rerank_candidates(index, question, candidates)
+    return [docs[i] for i in candidates[:MAX_RETRIEVED]]
 
 
 # =============================================================================
